@@ -36,6 +36,16 @@ def inicializar_banco():
             entregue INTEGER DEFAULT 0
         )
     ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS trocas_chaves (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            remetente TEXT NOT NULL,
+            destinatario TEXT NOT NULL,
+            chave_publica TEXT NOT NULL,
+            salt TEXT NOT FULL
+        )
+    ''')
     conn.commit()
     conn.close()
 
@@ -137,7 +147,7 @@ def lidar_com_usuario(cliente_socket, endereco):
                     usuarios_online[usuario] = cliente_socket
 
                 resposta = {"status": "ok", "mensagem": "login bem sucedido."}
-                cliente_socket.send((json.dumps(resposta) + '\n').encode('utf-8'))
+                cliente_socket.sendall((json.dumps(resposta) + '\n').encode('utf-8'))
                 print(f"Login bem sucedido para {usuario}.")
 
 
@@ -152,15 +162,24 @@ def lidar_com_usuario(cliente_socket, endereco):
 
                 for msg in pendentes:
                     msg_id, remetente, texto, timestamp = msg
-                    pacote = {
-                        "acao": "enviar_mensagem",
-                        "remetente": remetente,
-                        "mensagem": texto,
-                        "timestamp": timestamp
-                    }
-                    cliente_socket.send((json.dumps(pacote) + '\n').encode('utf-8'))
+                    try:
+                        pacote_armazenado = json.loads(texto)
+                        pacote = {
+                            "acao": "enviar_mensagem",
+                            "id_mensagem": msg_id,
+                            "remetente": remetente,
+                            "nonce": pacote_armazenado["nonce"],
+                            "mensagem_cifrada": pacote_armazenado["mensagem_cifrada"],
+                            "timestamp": timestamp
+                        }
+                        cliente_socket.sendall((json.dumps(pacote) + '\n').encode('utf-8'))
+                        print(f"Mensagem pendente {msg_id} enviada para {usuario}.")
 
-                    cursor.execute('DELETE FROM mensagens WHERE id = ?', (msg_id,))
+                    except Exception as e:
+                        print(f"Falha ao entregar mensagem {msg_id}: {e}")
+                        break
+                        
+
 
                 conn.commit()
                 conn.close()
@@ -218,9 +237,47 @@ def escutar_mensagens(cliente_socket, usuario):
                 if acao == "trocar_chave":
                     remetente = requisicao.get("remetente")
                     destino = requisicao.get("destinatario")
+                    chave_publica = requisicao.get("chave_publica")
+                    salt = requisicao.get("salt")
+
+                    if not remetente or not destino or not chave_publica or not salt:
+                        print("Solicitação de troca de chaves incompleta.")
+                        continue
 
                     pacote = {
                         "acao": "trocar_chave",
+                        "remetente": remetente,
+                        "chave_publica": chave_publica,
+                        "salt": salt
+                    }
+
+                    with lock:
+                        if destino in usuarios_online:
+                            try:
+                                destino_socket = usuarios_online[destino]
+                                destino_socket.sendall((json.dumps(pacote) + '\n').encode('utf-8'))
+                                print(f"Solicitação de chave encaminhada para {destino}.")
+                            except Exception as e:
+                                print(f"Falha ao encaminhar chave: {e}")
+                        else:
+                            conn = sqlite3.connect('usuarios.db')
+                            cursor = conn.cursor()
+                            cursor.execute('''
+                                INSERT INTO trocas_chave (
+                                    remetente, destinatario, chave_publica, salt
+                                )
+                                VALUES (?, ?, ?, ?)
+                            ''', (remetente, destino, chave_publica, salt))
+                            conn.commit()
+                            conn.close()
+                            print(f"Solicitação de chave armazenada para {destino}")
+
+                if acao == "resposta_chave":
+                    remetente = requisicao.get("remetente")
+                    destino = requisicao.get("destinatario")
+
+                    pacote = {
+                        "acao": "resposta_chave",
                         "remetente": remetente,
                         "chave_publica": requisicao.get("chave_publica"),
                         "salt": requisicao.get("salt")
@@ -230,16 +287,16 @@ def escutar_mensagens(cliente_socket, usuario):
                         if destino in usuarios_online:
                             try:
                                 destino_socket = usuarios_online[destino]
-
-                                destino_socket.sendall((json.dumps(pacote) + '\n').encode('utf-8'))
-                                print(f"Chave publica de {remetente}" f"encaminhada para {destino}.")
+                                destino_socket.sendall(
+                                    (json.dumps(pacote) + '\n').encode('utf-8')
+                                )
+                                print(f"[OK] Resposta de chave encaminhada para {destino}.")
                             except Exception as e:
-                                print(f"[ERRO] Falha ao encaminhar chave: {e}")
+                                print(f"[ERRO] Falha ao encaminhar resposta de chave: {e}")
                         else:
-                            print(f"[AVISO] {destino} está offline." "Troca de chaves não realizada.")
+                            print(f"[AVISO] Desinatario {destino} está offline.")
 
                 if acao == "enviar_mensagem":
-
                     remetente = requisicao.get("remetente")
                     destino = requisicao.get("destinatario")
                     mensagem_cifrada = requisicao.get("mensagem_cifrada")
@@ -250,7 +307,7 @@ def escutar_mensagens(cliente_socket, usuario):
                         print("[ERRO] Mensagem criptografada incompleta.")
                         continue
 
-                    pacote = {
+                    pacote_armazenado = {
                         "acao": "enviar_mensagem",
                         "remetente": remetente,
                         "mensagem_cifrada": mensagem_cifrada,
@@ -258,32 +315,59 @@ def escutar_mensagens(cliente_socket, usuario):
                         "timestamp": timestamp
                     }
 
+                    id_mensagem = salvar_mensagem_offline(
+                        remetente,
+                        destino,
+                        json.dumps(pacote_armazenado),
+                        timestamp
+                    )
+
+                    pacote = {
+                        "acao": "enviar_mensagem",
+                        "id_mensagem": id_mensagem,
+                        "remetente": remetente,
+                        "nonce": nonce,
+                        "mensagem_cifrada": mensagem_cifrada,
+                        "timestamp": timestamp
+                    }
+
                     with lock:
                         if destino in usuarios_online:
                             try:
                                 destino_socket = usuarios_online[destino]
+
                                 destino_socket.sendall(
                                     (json.dumps(pacote) + '\n').encode('utf-8')
                                 )
+
                                 print(f"Mensagem cifrada de {remetente} para {destino} enviada.")
+
                             except Exception as e:
                                 print(f"[ERRO] Falha na entrega: {e}")
-
-                                salvar_mensagem_offline(
-                                    remetente,
-                                    destino,
-                                    json.dumps(pacote),
-                                    timestamp
-                                )
-
+                                
                         else:
-                            salvar_mensagem_offline(
-                                remetente,
-                                destino,
-                                json.dumps(pacote),
-                                timestamp
-                            )
                             print(f"{destino} offline. Mensagem cifrada armazenada.")
+
+                elif acao == "confirmar_entrega":
+                    id_mensagem = requisicao.get("id_mensagem")
+
+                    if id_mensagem is not None:
+                        conn = sqlite3.connect('usuarios.db')
+                        cursor = conn.cursor()
+
+                        cursor.execute('''
+                            UPDATE mensagens
+                            SET entregue = 1
+                            WHERE id = ? AND destinatario = ? AND entregue = 0
+                        ''', (id_mensagem, usuario))
+
+                        if cursor.rowcount > 0:
+                            print(f"[OK] Mensagem {id_mensagem} confirmada por {usuario}.")
+                        else:
+                            print(f"[AVISO] Confirmação inválida ou já processada: {id_mensagem}.")
+
+                        conn.commit()
+                        conn.close()
 
                 elif acao == "digitando":
                     tratar_digitando(requisicao)
@@ -312,7 +396,9 @@ def salvar_mensagem_offline(remetente, destinatario, mensagem_cifrada, timestamp
         VALUES (?, ?, ?, ?, 0)
     ''', (remetente, destinatario, mensagem_cifrada, timestamp))
     conn.commit()
+    id_mensagem = cursor.lastrowid
     conn.close()
+    return id_mensagem
 
 def autenticar_usuario(usuario, senha):
     conn = sqlite3.connect('usuarios.db')

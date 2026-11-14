@@ -13,7 +13,9 @@ from Security import (
     gerar_chaves_dh,
     serializar_chave_publica,
     carregar_chave_publica,
-    derivar_chave_sessao
+    derivar_chave_sessao,
+    criptografar_mensagem,
+    descriptografar_mensagem
 )
 
 timer_digitacao = None
@@ -151,16 +153,48 @@ def receber_mensagens():
 
                     if acao == "enviar_mensagem":
                         remetente = mensagem["remetente"]
-                        texto = mensagem["mensagem"]
+                        nonce = base64.b64decode(mensagem["nonce"])
+                        mensagem_cifrada = base64.base64decode(mensagem["mensagem_cifrada"])
                         timestamp = mensagem["timestamp"]
 
-                        if remetente not in conversas:
-                            conversas[remetente] = []
+                        chave = chaves_sessao.get(remetente)
 
-                        conversas[remetente].append((remetente, texto, timestamp))
+                        if chave is None:
+                            print(f"[ERRO] Chave de sessão não encontrada para {remetente}.")
+                            continue
 
-                        if remetente == destinatario_atual:
-                            root.after(0, mostrar_conversa, destinatario_atual)
+                        try:
+                            texto = descriptografar_mensagem(
+                                chave,
+                                nonce,
+                                mensagem_cifrada
+                            )
+
+                            id_mensagem = mensagem.get("id_mensagem")
+
+                            if id_mensagem is not None:
+                                enviar_json({
+                                    "acao": "confirmar_entrega",
+                                    "id_mensagem": id_mensagem
+                                })
+
+                            if remetente not in conversas:
+                                conversas[remetente] = []
+
+                            conversas[remetente].append((remetente, texto, timestamp))
+
+                            if remetente == destinatario_atual:
+                                root.after(0, mostrar_conversa, destinatario_atual)
+
+                        except Exception as e:
+                            print(f"[ERRO] Falha ao descriptografar mensagem: {e}")
+
+                    elif acao == "trocar_chave":
+                        responder_troca_chaves(mensagem)
+
+                    elif acao == "resposta_chave":
+                        receber_resposta_chaves(mensagem)
+
                     elif acao == "status_digitacao":
                         status = (
                             f"{mensagem['usuario']} esta digitando..."
@@ -270,6 +304,7 @@ def atualizar_contatos():
 
 def enviar_mensagens():
     global timer_digitacao
+    chave = chaves_sessao.get(destinatario_atual)
 
     texto = entry_mensagem.get()
     if not texto.strip():
@@ -281,15 +316,26 @@ def enviar_mensagens():
             "Selecione um contato primeiro"
         )
         return
+
+    if chave is None:
+        messagebox.showwarning(
+            "Criptografia",
+            "A chave de sessão ainda não foi estabelecida com este contato."
+        )
+        return
+
+    nonce, mensagem_cifrada = criptografar_mensagem(chave, texto)
     
     pacote = {
         "acao": "enviar_mensagem",
         "remetente": usuario,
         "destinatario": destinatario_atual,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "mensagem": texto
+        "nonce": base64.b64encode(nonce).decode("utf-8"),
+        "mensagem_cifrada": base64.b64encode(mensagem_cifrada).decode("utf-8")
     }
     enviar_json(pacote)
+
     if destinatario_atual not in conversas:
         conversas[destinatario_atual] = []
     conversas[destinatario_atual].append(("Você", texto, pacote["timestamp"]))
@@ -448,6 +494,7 @@ def selecionar_contato(event):
         contato = contatos_disponiveis[indice[0]]
         destinatario_atual = contato["nome"]
         label_status.config(text=f"Conversando com: {destinatario_atual}")
+        iniciar_troca_chaves()
         mostrar_conversa(destinatario_atual)
 
 lista_contatos = tk.Listbox(root, height=10)
@@ -547,6 +594,44 @@ def responder_troca_chaves(requisicao):
         "chave_publica": base64.b64encode(serializar_chave_publica(chave_publica)).decode('utf-8'),
         "salt": salt_recebido
     }
+
+def receber_resposta_chaves(requisicao):
+    remetente = requisicao.get("remetente")
+    chave_publica_remota = requisicao.get("chave_publica")
+    salt_recebido = requisicao.get("salt")
+
+    if not remetente or not chave_publica_remota or not salt_recebido:
+        print("[ERRO] Não existe uma troca de chaves pendentes.")
+        return
+
+    estado = estado_troca_chaves.get(remetente)
+
+    if estado is None:
+        print("[ERRO] Não existe uma troca de chaves pendente.")
+        return
+
+    chave_privada = estado["chave_privada"]
+    salt_original = estado["salt"]
+    salt = base64.b64decode(salt_recebido)
+
+    if salt != salt_original:
+        print("[ERRO] O salt recebido não corresponde ao original.")
+        return
+
+    chave_bytes = base64.b64decode(chave_publica_remota)
+    chave_publica = carregar_chave_publica(chave_bytes)
+
+    chaves_sessao = derivar_chave_sessao(
+        chave_privada,
+        chave_publica,
+        salt_original
+    )
+
+    chaves_sessao[remetente] = chaves_sessao
+
+    del estado_troca_chaves[remetente]
+    print(f"[OK] chave de sessao estabelecida com {remetente}.")
+
 
 # Tela de Login
 frame_login = tk.Frame(root)
