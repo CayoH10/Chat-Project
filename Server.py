@@ -43,7 +43,7 @@ def inicializar_banco():
             remetente TEXT NOT NULL,
             destinatario TEXT NOT NULL,
             chave_publica TEXT NOT NULL,
-            salt TEXT NOT FULL
+            salt TEXT NOT NULL
         )
     ''')
     conn.commit()
@@ -146,24 +146,65 @@ def lidar_com_usuario(cliente_socket, endereco):
                 with lock:
                     usuarios_online[usuario] = cliente_socket
 
-                resposta = {"status": "ok", "mensagem": "login bem sucedido."}
+                resposta = {
+                    "status": "ok",
+                    "mensagem": "login bem sucedido."
+                }
                 cliente_socket.sendall((json.dumps(resposta) + '\n').encode('utf-8'))
                 print(f"Login bem sucedido para {usuario}.")
 
+        # 1. Buscar solicitações de troca de chaves
+                conn_chaves = sqlite3.connect('usuarios.db')
+                cursor_chaves = conn_chaves.cursor()
 
-                conn = sqlite3.connect('usuarios.db')
-                cursor = conn.cursor()
-                cursor.execute('''
+                cursor_chaves.execute('''
+                    SELECT id, remetente, chave_publica, salt
+                    FROM trocas_chaves
+                    WHERE destinatario = ?
+                ''', (usuario,))
+
+                trocas_pendentes = cursor_chaves.fetchall()
+                conn_chaves.close()
+
+        # 2. Enviar solicitações de troca de chaves
+                for troca in trocas_pendentes:
+                    id_troca, remetente, chave_publica, salt = troca
+
+                    pacote = {
+                        "acao": "trocar_chave",
+                        "id_troca": id_troca,
+                        "remetente": remetente,
+                        "chave_publica": chave_publica,
+                        "salt": salt
+                    }
+
+                    try:
+                        cliente_socket.sendall((json.dumps(pacote) + '\n').encode('utf-8'))
+                        print(f"Solicitação de chave de {remetente} enviada para {usuario}.")
+                    except Exception as e:
+                        print(f"Falha ao enviar solicitação de chave: {e}")
+                        break
+
+        # 3. Buscar mensagens pendentes
+                conn_msgs = sqlite3.connect('usuarios.db')
+                cursor_msgs = conn_msgs.cursor()
+
+                cursor_msgs.execute('''
                     SELECT id, remetente, mensagem, timestamp
                     FROM mensagens
-                    WHERE destinatario = ? AND entregue = 0  
+                    WHERE destinatario = ? AND entregue = 0
                 ''', (usuario,))
-                pendentes = cursor.fetchall()
 
+                pendentes = cursor_msgs.fetchall()
+                conn_msgs.close()
+
+        # 4. Enviar mensagens pendentes
                 for msg in pendentes:
                     msg_id, remetente, texto, timestamp = msg
+
                     try:
                         pacote_armazenado = json.loads(texto)
+
                         pacote = {
                             "acao": "enviar_mensagem",
                             "id_mensagem": msg_id,
@@ -172,20 +213,17 @@ def lidar_com_usuario(cliente_socket, endereco):
                             "mensagem_cifrada": pacote_armazenado["mensagem_cifrada"],
                             "timestamp": timestamp
                         }
+
                         cliente_socket.sendall((json.dumps(pacote) + '\n').encode('utf-8'))
                         print(f"Mensagem pendente {msg_id} enviada para {usuario}.")
 
                     except Exception as e:
                         print(f"Falha ao entregar mensagem {msg_id}: {e}")
                         break
-                        
-
-
-                conn.commit()
-                conn.close()
 
                 print(f"{len(pendentes)} mensagens pendentes entregues para {usuario}")
-       
+
+        # 5. Continuar escutando o cliente
                 escutar_mensagens(cliente_socket, usuario)
 
         elif acao == "digitando":
@@ -235,6 +273,7 @@ def escutar_mensagens(cliente_socket, usuario):
                 acao = requisicao.get("acao")
 
                 if acao == "trocar_chave":
+                    print("[DEBUG] Servidor recebeu uma solicitação de troca de chaves.")
                     remetente = requisicao.get("remetente")
                     destino = requisicao.get("destinatario")
                     chave_publica = requisicao.get("chave_publica")
@@ -252,6 +291,9 @@ def escutar_mensagens(cliente_socket, usuario):
                     }
 
                     with lock:
+                        print("Usuarios online:", list(usuarios_online.keys()))
+                        print("Destinatario da troca:", destino)
+                        print(f"[DEBUG] Remetente: {remetente} | Destinatário: {destino}")
                         if destino in usuarios_online:
                             try:
                                 destino_socket = usuarios_online[destino]
@@ -263,7 +305,7 @@ def escutar_mensagens(cliente_socket, usuario):
                             conn = sqlite3.connect('usuarios.db')
                             cursor = conn.cursor()
                             cursor.execute('''
-                                INSERT INTO trocas_chave (
+                                INSERT INTO trocas_chaves (
                                     remetente, destinatario, chave_publica, salt
                                 )
                                 VALUES (?, ?, ?, ?)
@@ -374,6 +416,23 @@ def escutar_mensagens(cliente_socket, usuario):
 
                 elif acao == "parou_digitacao":
                     tratar_parar_digitacao(requisicao)
+
+                elif acao == "confirmar_troca_chave":
+                    id_troca = requisicao.get("id_troca")
+                    if id_troca is not None:
+                        conn = sqlite3.connect('usuarios.db')
+                        cursor = conn.cursor()
+                        cursor.execute('''
+                            DELETE FROM trocas_chaves
+                            WHERE id = ? AND destinatario = ?
+                        ''',(id_troca, usuario))
+
+                        if cursor.rowcount > 0:
+                            print(f"[OK] Solicitação de chave {id_troca} removida do banco.")
+                        else:
+                            print(f"[AVISO] Solicitação {id_troca} não encontrada.")
+                        conn.commit()
+                        conn.close()
 
     except Exception as e:
         print(f"Conexão perdida com {usuario}: {e}")

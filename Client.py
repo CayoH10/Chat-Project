@@ -8,6 +8,7 @@ import threading
 import time
 import os
 import base64
+import traceback
 
 from Security import (
     gerar_chaves_dh,
@@ -22,6 +23,7 @@ timer_digitacao = None
 sock = None
 usuario = ""
 destinatario_atual = ""
+buffer = ""
 contatos_disponiveis = []
 conversas = {}
 estado_troca_chaves = {}
@@ -154,7 +156,7 @@ def receber_mensagens():
                     if acao == "enviar_mensagem":
                         remetente = mensagem["remetente"]
                         nonce = base64.b64decode(mensagem["nonce"])
-                        mensagem_cifrada = base64.base64decode(mensagem["mensagem_cifrada"])
+                        mensagem_cifrada = base64.b64decode(mensagem["mensagem_cifrada"])
                         timestamp = mensagem["timestamp"]
 
                         chave = chaves_sessao.get(remetente)
@@ -170,6 +172,11 @@ def receber_mensagens():
                                 mensagem_cifrada
                             )
 
+                            if remetente not in conversas:
+                                 conversas[remetente] = []
+
+                            conversas[remetente].append((remetente, texto, timestamp))
+
                             id_mensagem = mensagem.get("id_mensagem")
 
                             if id_mensagem is not None:
@@ -177,11 +184,6 @@ def receber_mensagens():
                                     "acao": "confirmar_entrega",
                                     "id_mensagem": id_mensagem
                                 })
-
-                            if remetente not in conversas:
-                                conversas[remetente] = []
-
-                            conversas[remetente].append((remetente, texto, timestamp))
 
                             if remetente == destinatario_atual:
                                 root.after(0, mostrar_conversa, destinatario_atual)
@@ -210,7 +212,7 @@ def receber_mensagens():
                     print(f"[ERRO] JSON inválido: {e}")
         except Exception as e:
             print(f"[ERRO] Conexão perdida: {e}")
-
+            traceback.print_exc()
             atualizar_status_conexao("Conexão perdida. Tentando reconectar...", "red")
             root.after(0, lambda: messagebox.showwarning("Conexão perdida", "Tentando reconectar ao servidor..."))
             tentar_reconectar()
@@ -298,10 +300,6 @@ def carregar_contatos():
             resposta.get("mensagem")
         )
 
-def atualizar_contatos():
-    carregar_contatos()
-    root.after(3000, atualizar_contatos)
-
 def enviar_mensagens():
     global timer_digitacao
     chave = chaves_sessao.get(destinatario_atual)
@@ -377,7 +375,7 @@ def atualizar_status_conexao(msg, cor="gray"):
         label_status.after(5000, lambda: label_status.config(text=""))
 
 def iniciar_chat():
-    global usuario, destinatario_atual, sock
+    global usuario, destinatario_atual, sock, buffer
 
     usuario = entry_usuario.get()
     senha = entry_senha.get()
@@ -418,9 +416,8 @@ def iniciar_chat():
 
             threading.Thread(target=receber_mensagens, daemon=True).start()
             carregar_contatos()
-            atualizar_contatos()
 
-            root.after(1000, atualizar_contatos_periodicamente)
+            root.after(5000, atualizar_contatos_periodicamente)
 
         else:
             messagebox.showerror("Erro", resposta.get("Mensagem", "Falha no login"))
@@ -494,7 +491,18 @@ def selecionar_contato(event):
         contato = contatos_disponiveis[indice[0]]
         destinatario_atual = contato["nome"]
         label_status.config(text=f"Conversando com: {destinatario_atual}")
-        iniciar_troca_chaves()
+        print(f"[DEBUG] {usuario} selecionou {destinatario_atual}")
+        print("[DEBUG] Chaves de sessão:", list(chaves_sessao.keys()))
+        print("[DEBUG] Trocas em andamento:", list(estado_troca_chaves.keys()))
+
+        if (
+            destinatario_atual not in chaves_sessao
+            and destinatario_atual not in estado_troca_chaves
+        ):
+            print("[DEBUG] Condição satisfeita. Iniciando troca.")
+            iniciar_troca_chaves()
+        else:
+            print("[DEBUG] Condição não satisfeita. Troca não iniciada.")
         mostrar_conversa(destinatario_atual)
 
 lista_contatos = tk.Listbox(root, height=10)
@@ -539,6 +547,7 @@ def atualizar_contatos_periodicamente():
     root.after(5000, atualizar_contatos_periodicamente)
 
 def iniciar_troca_chaves():
+    print(f"[DEBUG] iniciar_troca_chaves() chamada para {destinatario_atual}")
     if not destinatario_atual:
         return
 
@@ -561,7 +570,7 @@ def iniciar_troca_chaves():
         ).decode("utf-8"),
         "salt": base64.b64encode(salt).decode("utf-8")
     }
-
+    print(f"[DEBUG] Enviando solicitação de chave para {destinatario_atual}")
     enviar_json(pacote)
 
 def responder_troca_chaves(requisicao):
@@ -579,13 +588,13 @@ def responder_troca_chaves(requisicao):
     chave_publica_remota = carregar_chave_publica(chave_bytes)
     salt = base64.b64decode(salt_recebido)
 
-    chaves_sessao = derivar_chave_sessao(
+    chave_sessao = derivar_chave_sessao(
         chave_privada,
         chave_publica_remota,
         salt
     )
 
-    chaves_sessao[remetente] = chaves_sessao
+    chaves_sessao[remetente] = chave_sessao
 
     pacote = {
         "acao": "resposta_chave",
@@ -594,6 +603,11 @@ def responder_troca_chaves(requisicao):
         "chave_publica": base64.b64encode(serializar_chave_publica(chave_publica)).decode('utf-8'),
         "salt": salt_recebido
     }
+    enviar_json(pacote)
+    id_troca = requisicao.get("id_troca")
+    if id_troca is not None:
+        enviar_json({"acao": "confirmar_troca_chave", "id_troca": id_troca})
+        print(f"[OK] Solicitação de chave {id_troca} confirmada.")
 
 def receber_resposta_chaves(requisicao):
     remetente = requisicao.get("remetente")
@@ -601,15 +615,14 @@ def receber_resposta_chaves(requisicao):
     salt_recebido = requisicao.get("salt")
 
     if not remetente or not chave_publica_remota or not salt_recebido:
-        print("[ERRO] Não existe uma troca de chaves pendentes.")
+        print("[ERRO] Resposta de troca de chaves incompleta.")
         return
 
     estado = estado_troca_chaves.get(remetente)
 
     if estado is None:
-        print("[ERRO] Não existe uma troca de chaves pendente.")
+        print(f"[AVISO] Resposta de chave inesperada de {remetente}.")
         return
-
     chave_privada = estado["chave_privada"]
     salt_original = estado["salt"]
     salt = base64.b64decode(salt_recebido)
@@ -621,13 +634,13 @@ def receber_resposta_chaves(requisicao):
     chave_bytes = base64.b64decode(chave_publica_remota)
     chave_publica = carregar_chave_publica(chave_bytes)
 
-    chaves_sessao = derivar_chave_sessao(
+    chave_sessao = derivar_chave_sessao(
         chave_privada,
         chave_publica,
         salt_original
     )
 
-    chaves_sessao[remetente] = chaves_sessao
+    chaves_sessao[remetente] = chave_sessao
 
     del estado_troca_chaves[remetente]
     print(f"[OK] chave de sessao estabelecida com {remetente}.")

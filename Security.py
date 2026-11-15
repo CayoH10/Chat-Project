@@ -18,8 +18,6 @@ ARQUIVO_CERTIFICADO = PASTA_SEGURANCA / "servidor_cert.pem"
 ARQUIVO_CHAVE_PRIVADA = PASTA_SEGURANCA / "servidor_chave.pem"
 
 def gerar_certificado_servidor():
-    if ARQUIVO_CERTIFICADO.exists() and ARQUIVO_CHAVE_PRIVADA.exists():
-        return
     chave = rsa.generate_private_key(
         public_exponent=65537,
         key_size=3072
@@ -38,7 +36,7 @@ def gerar_certificado_servidor():
         .public_key(chave.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(agora - timedelta(minutes=5))
-        .not_valid_after(agora + timedelta(minutes=365))
+        .not_valid_after(agora + timedelta(days=365))
         .add_extension(
             x509.SubjectAlternativeName([
                 x509.DNSName("localhost"),
@@ -65,7 +63,8 @@ def gerar_certificado_servidor():
         certificado.public_bytes(Encoding.PEM)
     )
 
-    print("Certificado de desenvolvimento criado.")
+    print("Novo certificado de desenvolvimento criado.")
+
 
 def criar_contexto_servidor():
     gerar_certificado_servidor()
