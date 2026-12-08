@@ -2,6 +2,8 @@ import tkinter as tk
 from tkinter import simpledialog, messagebox, scrolledtext
 from datetime import datetime, time
 from Security import proteger_socket_cliente
+from pathlib import Path
+import hashlib
 import socket
 import json
 import threading
@@ -16,7 +18,12 @@ from Security import (
     carregar_chave_publica,
     derivar_chave_sessao,
     criptografar_mensagem,
-    descriptografar_mensagem
+    descriptografar_mensagem,
+    gerar_chaves_identidade,
+    salvar_chave_privada,
+    carregar_chave_privada,
+    criptografar_mensagem_identidade,
+    descriptografar_mensagem_identidade
 )
 
 timer_digitacao = None
@@ -28,6 +35,8 @@ contatos_disponiveis = []
 conversas = {}
 estado_troca_chaves = {}
 chaves_sessao = {}
+chave_privada_identidade = None
+chaves_publicas_contatos = {}
 
 def registrar_gui():
     username = entry_novo_usuario.get()
@@ -39,12 +48,17 @@ def registrar_gui():
     cliente_socket = None
 
     try:
+        chave_privada, chave_publica = gerar_chaves_identidade()
+        chave_publica_bytes = serializar_chave_publica(chave_publica)
+
+        chave_publica_b64 = base64.b64encode(chave_publica_bytes).decode("utf-8")
         cliente_socket = conectar_servidor()
 
         mensagem = {
             "acao": "registrar",
             "username": username,
-            "senha": senha
+            "senha": senha,
+            "chave_publica": chave_publica_b64
         }
 
         cliente_socket.sendall((json.dumps(mensagem) + '\n').encode('utf-8'))
@@ -54,25 +68,33 @@ def registrar_gui():
             parte = cliente_socket.recv(4096)
 
             if not parte:
-                raise ConnectionError("O servidor encerrou a conexão")
+                raise ConnectionError("O servidor encerrou a conexão.")
             dados += parte
 
-        linha,_ = dados.split(b'\n', 1)
+        linha, _ = dados.split(b'\n', 1)
         resposta_json = json.loads(linha.decode('utf-8'))
 
         if resposta_json.get("status") == "ok":
+            identificador = hashlib.sha256(username.encode("utf-8")).hexdigest()
+
+            arquivo_chave = (Path("chaves_identidade") / f"{identificador}.pem")
+
+            salvar_chave_privada(chave_privada, arquivo_chave, senha)
+
             messagebox.showinfo("Sucesso", "Registro realizado com sucesso.")
             frame_registro.pack_forget()
             frame_login.pack()
+
         else:
             messagebox.showerror("Erro", f"Erro ao registrar: {resposta_json.get('mensagem')}")
 
     except Exception as e:
-        messagebox.showerror("Erro", f"Falha na conexão com servidor.\n{e}")
+        messagebox.showerror("Erro", f"Falha no registro.\n{e}")
 
     finally:
         if cliente_socket:
             cliente_socket.close()
+
 
 def conectar_servidor():
     cliente_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -155,41 +177,60 @@ def receber_mensagens():
 
                     if acao == "enviar_mensagem":
                         remetente = mensagem["remetente"]
-                        nonce = base64.b64decode(mensagem["nonce"])
-                        mensagem_cifrada = base64.b64decode(mensagem["mensagem_cifrada"])
                         timestamp = mensagem["timestamp"]
 
-                        chave = chaves_sessao.get(remetente)
-
-                        if chave is None:
-                            print(f"[ERRO] Chave de sessão não encontrada para {remetente}.")
-                            continue
-
                         try:
-                            texto = descriptografar_mensagem(
-                                chave,
+                            chave_publica_temporaria = base64.b64decode(
+                                mensagem["chave_publica_temporaria"],
+                                validate=True
+                            )
+
+                            salt = base64.b64decode(mensagem["salt"], validate=True)
+                            nonce = base64.b64decode(mensagem["nonce"], validate=True)
+                            mensagem_cifrada = base64.b64decode(mensagem["mensagem_cifrada"], validate=True)
+
+                            texto = descriptografar_mensagem_identidade(
+                                chave_privada_identidade,
+                                chave_publica_temporaria,
+                                salt,
                                 nonce,
                                 mensagem_cifrada
                             )
 
-                            if remetente not in conversas:
-                                 conversas[remetente] = []
+                        except Exception as e:
+                            print(f"Falha ao descriptografar mensagem: {e}")
+                            continue
 
-                            conversas[remetente].append((remetente, texto, timestamp))
+                        if remetente not in conversas:
+                            conversas[remetente] = []
 
-                            id_mensagem = mensagem.get("id_mensagem")
+                        conversas[remetente].append((remetente, texto, timestamp))
+                        id_mensagem = mensagem.get("id_mensagem")
 
-                            if id_mensagem is not None:
-                                enviar_json({
-                                    "acao": "confirmar_entrega",
-                                    "id_mensagem": id_mensagem
-                                })
+                        if id_mensagem is not None:
+                            enviar_json({
+                                "acao": "confirmar_entrega",
+                                "id_mensagem": id_mensagem
+                            })
 
-                            if remetente == destinatario_atual:
-                                root.after(0, mostrar_conversa, destinatario_atual)
+                        if remetente == destinatario_atual:
+                            root.after(0, mostrar_conversa, destinatario_atual)
+
+                    elif acao == "chave_publica_destinatario":
+                        destinatario = mensagem.get("destinatario")
+                        chave_publica_b64 = mensagem.get("chave_publica")
+
+                        if not destinatario or not chave_publica_b64:
+                            print(f"Chave pública de {destinatario} não encontrada.")
+                            continue
+
+                        try:
+                            chave_bytes = base64.b64decode(chave_publica_b64, validate=True)
+                            chaves_publicas_contatos[destinatario] = carregar_chave_publica(chave_bytes)
+                            print(f"Chave pública de {destinatario} carregada.")
 
                         except Exception as e:
-                            print(f"[ERRO] Falha ao descriptografar mensagem: {e}")
+                            print(f"Falha ao carregar chave pública: {e}")
 
                     elif acao == "trocar_chave":
                         responder_troca_chaves(mensagem)
@@ -302,7 +343,7 @@ def carregar_contatos():
 
 def enviar_mensagens():
     global timer_digitacao
-    chave = chaves_sessao.get(destinatario_atual)
+    chave_publica_destinatario = chaves_publicas_contatos.get(destinatario_atual)
 
     texto = entry_mensagem.get()
     if not texto.strip():
@@ -315,20 +356,23 @@ def enviar_mensagens():
         )
         return
 
-    if chave is None:
+    if chave_publica_destinatario is None:
         messagebox.showwarning(
-            "Criptografia",
-            "A chave de sessão ainda não foi estabelecida com este contato."
+            "Aguarde",
+            "A chave pública do contato ainda não foi carregada."
         )
         return
 
-    nonce, mensagem_cifrada = criptografar_mensagem(chave, texto)
+    chave_publica_temporaria, salt, nonce, mensagem_cifrada = (
+        criptografar_mensagem_identidade(chave_publica_destinatario, texto))
     
     pacote = {
         "acao": "enviar_mensagem",
         "remetente": usuario,
         "destinatario": destinatario_atual,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "chave_publica_temporaria": base64.b64encode(chave_publica_temporaria).decode("utf-8"),
+        "salt": base64.b64encode(salt).decode("utf-8"),
         "nonce": base64.b64encode(nonce).decode("utf-8"),
         "mensagem_cifrada": base64.b64encode(mensagem_cifrada).decode("utf-8")
     }
@@ -375,7 +419,7 @@ def atualizar_status_conexao(msg, cor="gray"):
         label_status.after(5000, lambda: label_status.config(text=""))
 
 def iniciar_chat():
-    global usuario, destinatario_atual, sock, buffer
+    global usuario, destinatario_atual, sock, buffer, chave_privada_identidade
 
     usuario = entry_usuario.get()
     senha = entry_senha.get()
@@ -407,26 +451,66 @@ def iniciar_chat():
         resposta = json.loads(linha.decode('utf-8'))
 
         if resposta.get("status") == "ok":
+
+            identificador = hashlib.sha256(usuario.encode("utf-8")).hexdigest()
+            arquivo_chave = Path("chaves_identidade") / f"{identificador}.pem"
+
+            if arquivo_chave.exists():
+                chave_privada_identidade = carregar_chave_privada(arquivo_chave, senha)
+            else:
+                chave_privada_identidade, chave_publica_identidade = gerar_chaves_identidade()
+
+                salvar_chave_privada(
+                    chave_privada_identidade,
+                    arquivo_chave,
+                    senha
+                )
+
+            chave_publica_identidade = chave_privada_identidade.public_key()
+
+            chave_publica_serializada = serializar_chave_publica(
+                chave_publica_identidade
+            )
+
+            chave_publica_base64 = base64.b64encode(
+                chave_publica_serializada
+            ).decode("utf-8")
+
+
+            enviar_json({
+                "acao": "atualizar_chave_publica",
+                "chave_publica": chave_publica_base64
+            })
+
+            print("[DEBUG CLIENTE] Solicitação de atualização da chave pública enviada.")
+            
             buffer = restante.decode('utf-8')
 
-            messagebox.showinfo("Sucesso", "Login realizado com sucesso.")
+            messagebox.showinfo("Login", "Login realizado com sucesso!")
 
             frame_login.pack_forget()
-            frame_chat.pack()
+            frame_chat.pack(fill="both", expand=True)
 
-            threading.Thread(target=receber_mensagens, daemon=True).start()
+            threading.Thread(
+                target=receber_mensagens,
+                daemon=True
+            ).start()
+
             carregar_contatos()
 
-            root.after(5000, atualizar_contatos_periodicamente)
-
         else:
-            messagebox.showerror("Erro", resposta.get("Mensagem", "Falha no login"))
+            messagebox.showerror(
+                "Erro",
+                resposta.get("mensagem", "Falha no login")
+            )
             sock.close()
             sock = None
+
     except Exception as e:
         if sock:
             sock.close()
             sock = None
+
         messagebox.showerror("Erro", f"Erro ao conectar ao servidor: {e}")
 
 
@@ -491,6 +575,10 @@ def selecionar_contato(event):
         contato = contatos_disponiveis[indice[0]]
         destinatario_atual = contato["nome"]
         label_status.config(text=f"Conversando com: {destinatario_atual}")
+        enviar_json({
+            "acao": "obter_chave_publica",
+            "destinatario": destinatario_atual
+        })
         print(f"[DEBUG] {usuario} selecionou {destinatario_atual}")
         print("[DEBUG] Chaves de sessão:", list(chaves_sessao.keys()))
         print("[DEBUG] Trocas em andamento:", list(estado_troca_chaves.keys()))
@@ -646,7 +734,7 @@ def receber_resposta_chaves(requisicao):
     print(f"[OK] chave de sessao estabelecida com {remetente}.")
 
 
-# Tela de Login
+
 frame_login = tk.Frame(root)
 
 tk.Label(frame_login, text="Usuário:").pack()

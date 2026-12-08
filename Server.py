@@ -22,9 +22,17 @@ def inicializar_banco():
         CREATE TABLE IF NOT EXISTS usuarios (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
-            senha_hash TEXT NOT NULL
+            senha_hash TEXT NOT NULL,
+            chave_publica TEXT
         )
     ''')
+
+    cursor.execute("""PRAGMA table_info(usuarios)""")
+    colunas = [coluna[1] for coluna in cursor.fetchall()]
+    if "chave_publica" not in colunas:
+        cursor.execute("""
+            ALTER TABLE usuarios
+            ADD COLUMN chave_publica TEXT""")
 
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS mensagens (
@@ -50,26 +58,44 @@ def inicializar_banco():
     conn.close()
 
 
-def registrar_usuario(username, senha):
+def registrar_usuario(username, senha, chave_publica):
     conn = sqlite3.connect('usuarios.db')
     cursor = conn.cursor()
-    
+
     senha_hash = ph.hash(senha)
 
     try:
-        cursor.execute('INSERT INTO usuarios (username, senha_hash) VALUES (?, ?)', (username, senha_hash))
+        cursor.execute('''
+            INSERT INTO usuarios (username, senha_hash, chave_publica)
+            VALUES (?, ?, ?)
+        ''', (username, senha_hash, chave_publica))
+
         conn.commit()
-        return {"status": "ok", "mensagem": "Usuário registrado com sucesso!"}
+
+        return {
+            "status": "ok",
+            "mensagem": "Usuário registrado com sucesso!"
+        }
+
     except sqlite3.IntegrityError:
-        return {"status": "erro", "mensagem": "Usuário já existe."}
+        return {
+            "status": "erro",
+            "mensagem": "Usuário já existe."
+        }
+
     except Exception as e:
-        return {"status": "erro", "mensagem": f"Erro inesperado: {e}"}
+        return {
+            "status": "erro",
+            "mensagem": f"Erro inesperado: {e}"
+        }
+
     finally:
         conn.close()
 
 def lidar_com_usuario(cliente_socket, endereco):
     print(f"Cliente conectado: {endereco}")
     acao = None
+    usuario_autenticado = None
 
     try:
         dados = cliente_socket.recv(1024).decode('utf-8')
@@ -84,9 +110,11 @@ def lidar_com_usuario(cliente_socket, endereco):
         if acao == "registrar":
             usuario = requisicao.get("username")
             senha = requisicao.get("senha")
-            resposta = registrar_usuario(usuario, senha)
-            cliente_socket.send((json.dumps(resposta) + '\n').encode('utf-8'))
-            print("Resposta enviada ao cliente.")
+            chave_publica = requisicao.get("chave_publica")
+
+            resposta = registrar_usuario(usuario, senha, chave_publica)
+            cliente_socket.sendall((json.dumps(resposta) + '\n').encode('utf-8'))
+
         
         elif acao == "listar_contatos":
             conn = sqlite3.connect('usuarios.db')
@@ -143,6 +171,7 @@ def lidar_com_usuario(cliente_socket, endereco):
             senha = requisicao.get("senha")
 
             if autenticar_usuario(usuario, senha):
+                usuario_autenticado = usuario
                 with lock:
                     usuarios_online[usuario] = cliente_socket
 
@@ -153,7 +182,7 @@ def lidar_com_usuario(cliente_socket, endereco):
                 cliente_socket.sendall((json.dumps(resposta) + '\n').encode('utf-8'))
                 print(f"Login bem sucedido para {usuario}.")
 
-        # 1. Buscar solicitações de troca de chaves
+       
                 conn_chaves = sqlite3.connect('usuarios.db')
                 cursor_chaves = conn_chaves.cursor()
 
@@ -166,7 +195,7 @@ def lidar_com_usuario(cliente_socket, endereco):
                 trocas_pendentes = cursor_chaves.fetchall()
                 conn_chaves.close()
 
-        # 2. Enviar solicitações de troca de chaves
+        
                 for troca in trocas_pendentes:
                     id_troca, remetente, chave_publica, salt = troca
 
@@ -185,7 +214,7 @@ def lidar_com_usuario(cliente_socket, endereco):
                         print(f"Falha ao enviar solicitação de chave: {e}")
                         break
 
-        # 3. Buscar mensagens pendentes
+        
                 conn_msgs = sqlite3.connect('usuarios.db')
                 cursor_msgs = conn_msgs.cursor()
 
@@ -198,7 +227,7 @@ def lidar_com_usuario(cliente_socket, endereco):
                 pendentes = cursor_msgs.fetchall()
                 conn_msgs.close()
 
-        # 4. Enviar mensagens pendentes
+        
                 for msg in pendentes:
                     msg_id, remetente, texto, timestamp = msg
 
@@ -209,6 +238,8 @@ def lidar_com_usuario(cliente_socket, endereco):
                             "acao": "enviar_mensagem",
                             "id_mensagem": msg_id,
                             "remetente": remetente,
+                            "chave_publica_temporaria": pacote_armazenado["chave_publica_temporaria"],
+                            "salt": pacote_armazenado["salt"],
                             "nonce": pacote_armazenado["nonce"],
                             "mensagem_cifrada": pacote_armazenado["mensagem_cifrada"],
                             "timestamp": timestamp
@@ -223,7 +254,7 @@ def lidar_com_usuario(cliente_socket, endereco):
 
                 print(f"{len(pendentes)} mensagens pendentes entregues para {usuario}")
 
-        # 5. Continuar escutando o cliente
+        
                 escutar_mensagens(cliente_socket, usuario)
 
         elif acao == "digitando":
@@ -340,55 +371,112 @@ def escutar_mensagens(cliente_socket, usuario):
 
                 if acao == "enviar_mensagem":
                     remetente = requisicao.get("remetente")
-                    destino = requisicao.get("destinatario")
+                    destinatario = requisicao.get("destinatario")
                     mensagem_cifrada = requisicao.get("mensagem_cifrada")
                     nonce = requisicao.get("nonce")
                     timestamp = requisicao.get("timestamp")
+                    chave_publica_temporaria = requisicao.get("chave_publica_temporaria")
+                    salt = requisicao.get("salt")
 
-                    if not remetente or not destino or not mensagem_cifrada or not nonce:
-                        print("[ERRO] Mensagem criptografada incompleta.")
+                    if not all([remetente, destinatario, nonce, mensagem_cifrada, timestamp, chave_publica_temporaria, salt]):
+                        print("Pacote de mensagem incompleto.")
                         continue
 
-                    pacote_armazenado = {
-                        "acao": "enviar_mensagem",
-                        "remetente": remetente,
-                        "mensagem_cifrada": mensagem_cifrada,
-                        "nonce": nonce,
-                        "timestamp": timestamp
-                    }
+                    dados_cifrados = json.dumps({
+                        "chave_publica_temporaria": requisicao.get("chave_publica_temporaria"),
+                        "salt": requisicao.get("salt"),
+                        "nonce": requisicao.get("nonce"),
+                        "mensagem_cifrada": requisicao.get("mensagem_cifrada")
+                    })
 
-                    id_mensagem = salvar_mensagem_offline(
-                        remetente,
-                        destino,
-                        json.dumps(pacote_armazenado),
-                        timestamp
-                    )
+                    id_mensagem = salvar_mensagem_offline(remetente, destinatario, dados_cifrados, timestamp)
 
-                    pacote = {
-                        "acao": "enviar_mensagem",
-                        "id_mensagem": id_mensagem,
-                        "remetente": remetente,
-                        "nonce": nonce,
-                        "mensagem_cifrada": mensagem_cifrada,
-                        "timestamp": timestamp
-                    }
+                    if destinatario in usuarios_online:
+                        try:
+                            socket_dest = usuarios_online[destinatario]
 
-                    with lock:
-                        if destino in usuarios_online:
-                            try:
-                                destino_socket = usuarios_online[destino]
+                            pacote = {
+                                "acao": "enviar_mensagem",
+                                "id_mensagem": id_mensagem,
+                                "remetente": remetente,
+                                "chave_publica_temporaria": chave_publica_temporaria,
+                                "salt": salt,
+                                "nonce": nonce,
+                                "mensagem_cifrada": mensagem_cifrada,
+                                "timestamp": timestamp
+                            }
 
-                                destino_socket.sendall(
-                                    (json.dumps(pacote) + '\n').encode('utf-8')
+                            socket_dest.sendall((json.dumps(pacote) + '\n').encode('utf-8'))
+                            print(f"Mensagem {id_mensagem} encaminhada para {destinatario}.")
+
+                        except Exception as e:
+                            print(f"Falha ao encaminhar mensagens: {e}")
+                    else:
+                        print(f"{destinatario} está offline. Mensagem {id_mensagem} armazenada.")
+
+                elif acao == "obter_chave_publica":
+                    destinatario = requisicao.get("destinatario")
+
+                    if not destinatario:
+                        print("Destinatário não informado.")
+                        continue
+                    try:
+                        with sqlite3.connect("usuarios.db") as conn:
+                            cursor = conn.cursor()
+
+                            cursor.execute("SELECT chave_publica FROM usuarios WHERE username = ?",
+                                           (destinatario,))
+                            resultado = cursor.fetchone()
+
+                        if resultado and resultado[0]:
+                            resposta = {
+                                "acao": "chave_publica_destinatario",
+                                "destinatario": destinatario,
+                                "chave_publica": resultado[0]
+                            }
+                            cliente_socket.sendall((json.dumps(resposta) + "\n").encode("utf-8"))
+                            print(f"Chave publica de {destinatario} enviada para {usuario}.")
+
+                        else:
+                            print(f"Chave publica de {destinatario} não encontrada.")
+
+                            resposta = {
+                                "acao": "chave_publica_destinatario",
+                                "destinatario": destinatario,
+                                "chave_publica": None
+                            }
+                            cliente_socket.sendall((json.dumps(resposta) + "\n").encode("utf-8"))
+
+                    except Exception as e:
+                        print(f"Consulta de chave publica: {e}")
+
+                elif acao == "atualizar_chave_publica":
+                    chave_publica = requisicao.get("chave_publica")
+
+                    if not chave_publica:
+                        print(f"Chave pública ausente na solicitação de {usuario}.")
+
+                    else:
+                        try:
+                            with sqlite3.connect("usuarios.db") as conn:
+                                cursor = conn.cursor()
+
+                                cursor.execute("""
+                                    UPDATE usuarios
+                                    SET chave_publica = ?
+                                    WHERE username = ?
+                                    """,
+                                    (chave_publica, usuario)
                                 )
 
-                                print(f"Mensagem cifrada de {remetente} para {destino} enviada.")
+                                if cursor.rowcount > 0:
+                                    print(f"Chave pública atualizada para {usuario}.")
 
-                            except Exception as e:
-                                print(f"[ERRO] Falha na entrega: {e}")
-                                
-                        else:
-                            print(f"{destino} offline. Mensagem cifrada armazenada.")
+                                else:
+                                    print(f"Usuário {usuario} não encontrado.")
+
+                        except Exception as e:
+                            print(f"Falha ao atualizar chave publica: {e}.")
 
                 elif acao == "confirmar_entrega":
                     id_mensagem = requisicao.get("id_mensagem")
@@ -447,13 +535,13 @@ def escutar_mensagens(cliente_socket, usuario):
 
         print(f"Conexão encerrada: {usuario}")
 
-def salvar_mensagem_offline(remetente, destinatario, mensagem_cifrada, timestamp):
+def salvar_mensagem_offline(remetente, destinatario, dados_cifrados, timestamp):
     conn = sqlite3.connect('usuarios.db')
     cursor = conn.cursor()
     cursor.execute('''
         INSERT INTO mensagens (remetente, destinatario, mensagem, timestamp, entregue)
         VALUES (?, ?, ?, ?, 0)
-    ''', (remetente, destinatario, mensagem_cifrada, timestamp))
+    ''', (remetente, destinatario, dados_cifrados, timestamp))
     conn.commit()
     id_mensagem = cursor.lastrowid
     conn.close()

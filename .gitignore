@@ -1,0 +1,16 @@
+# Banco de dados local
+usuarios.db
+
+# Chaves privadas
+chaves_identidade/
+servidor_chave.pem
+
+# Certificados locais
+servidor_cert.pem
+
+# Arquivos temporários Python
+__pycache__/
+*.pyc
+
+# Ambiente virtual
+.venv/

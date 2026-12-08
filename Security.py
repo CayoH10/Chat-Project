@@ -157,3 +157,69 @@ def descriptografar_mensagem(chave, nonce, mensagem_cifrada):
         None
     )
     return mensagem_original.decode('utf-8')
+
+def gerar_chaves_identidade():
+    chave_privada = x25519.X25519PrivateKey.generate()
+    chave_publica = chave_privada.public_key()
+
+    return chave_privada, chave_publica
+
+def salvar_chave_privada(chave_privada, arquivo, senha):
+    dados = chave_privada.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.BestAvailableEncryption(
+            senha.encode("utf-8")
+        )
+    )
+
+    arquivo.parent.mkdir(parents=True, exist_ok=True)
+    arquivo.write_bytes(dados)
+
+def carregar_chave_privada(arquivo, senha):
+    dados = arquivo.read_bytes()
+
+    return serialization.load_pem_private_key(
+        dados,
+        password=senha.encode("utf-8")
+    )
+
+def obter_chave_publica_identidade(chave_privada):
+    return serializar_chave_publica(chave_privada.public_key())
+
+def criptografar_mensagem_identidade(chave_publica_destinatario, mensagem):
+    chave_privada_temp, chave_publica_temp = gerar_chaves_dh()
+
+    salt = os.urandom(16)
+
+    chave = derivar_chave_sessao(
+        chave_privada_temp,
+        chave_publica_destinatario,
+        salt
+    )
+
+    nonce, mensagem_cifrada = criptografar_mensagem(chave, mensagem)
+    chave_publica_bytes = serializar_chave_publica(chave_publica_temp)
+
+    return chave_publica_bytes, salt, nonce, mensagem_cifrada
+
+def descriptografar_mensagem_identidade(
+        chave_privada_destinatario,
+        chave_publica_temporaria,
+        salt,
+        nonce,
+        mensagem_cifrada
+):
+    chave_publica_temp = carregar_chave_publica(chave_publica_temporaria)
+
+    chave = derivar_chave_sessao(
+        chave_privada_destinatario,
+        chave_publica_temp,
+        salt
+    )
+
+    aes = AESGCM(chave)
+
+    mensagem_bytes = aes.decrypt(nonce, mensagem_cifrada, None)
+
+    return mensagem_bytes.decode("utf-8")
