@@ -1,12 +1,11 @@
 # Banco de dados local
 usuarios.db
 
-# Chaves privadas
+# Chaves privadas e certificados
+*.pem
+*.key
 chaves_identidade/
-servidor_chave.pem
-
-# Certificados locais
-servidor_cert.pem
+chaves_assinatura/
 
 # Arquivos temporários Python
 __pycache__/
@@ -15,7 +14,3 @@ __pycache__/
 # Ambiente virtual
 .venv/
 
-# Chaves privadas
-*.pem
-chaves_identidade/
-chaves_assinatura/
