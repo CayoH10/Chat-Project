@@ -23,7 +23,13 @@ from Security import (
     salvar_chave_privada,
     carregar_chave_privada,
     criptografar_mensagem_identidade,
-    descriptografar_mensagem_identidade
+    descriptografar_mensagem_identidade,
+    gerar_chaves_assinatura,
+    serializar_chave_publica_assinatura,
+    assinar_mensagem,
+    verificar_assinatura,
+    carregar_chave_publica_assinatura,
+    assinar_mensagem
 )
 
 timer_digitacao = None
@@ -37,6 +43,10 @@ estado_troca_chaves = {}
 chaves_sessao = {}
 chave_privada_identidade = None
 chaves_publicas_contatos = {}
+chaves_assinatura_contatos = {}
+chave_privada_assinatura = None
+mensagens_aguardando_chave = {}
+solicitacoes_chaves_pendentes = set()
 
 def registrar_gui():
     username = entry_novo_usuario.get()
@@ -145,13 +155,102 @@ def tentar_reconectar():
         if resposta.get("status") == "ok":
             sock = novo_socket
             buffer = restante.decode('utf-8')
-            print("[INFO] Reconectado com sucesso.")
+            print("Reconectado com sucesso.")
         else:
             novo_socket.close()
-            print("[ERRO] Falha ao reconectar:", resposta.get("mensagem"))
+            print("Falha ao reconectar:", resposta.get("mensagem"))
 
     except Exception as e:
-        print(f"[ERRO] Não foi possivel reconectar: {e}")
+        print(f"Não foi possivel reconectar: {e}")
+
+def processar_mensagem_recebida(mensagem):
+    remetente = mensagem["remetente"]
+    timestamp = mensagem["timestamp"]
+
+    chave_assinatura = chaves_assinatura_contatos.get(remetente)
+
+    if chave_assinatura is None:
+        print(f"Mensagem de {remetente} aguardando chave de assinatura.")
+
+        if remetente not in mensagens_aguardando_chave:
+            mensagens_aguardando_chave[remetente] = []
+
+        mensagens_aguardando_chave[remetente].append(mensagem)
+
+        if remetente not in solicitacoes_chaves_pendentes:
+            solicitacoes_chaves_pendentes.add(remetente)
+
+            enviar_json({
+                "acao": "obter_chave_publica",
+                "destinatario": remetente
+            })
+        return
+
+    try:
+        assinatura = base64.b64decode(
+            mensagem["assinatura"],
+            validate=True
+        )
+
+        dados_assinatura = json.dumps({
+            "remetente": remetente,
+            "destinatario": mensagem.get("destinatario"),
+            "timestamp": timestamp,
+            "chave_publica_temporaria": mensagem["chave_publica_temporaria"],
+            "salt": mensagem["salt"],
+            "nonce": mensagem["nonce"],
+            "mensagem_cifrada": mensagem["mensagem_cifrada"],
+            "mac": mensagem["mac"]
+        }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+        if not verificar_assinatura(
+            chave_assinatura,
+            dados_assinatura,
+            assinatura
+        ):
+            print(f"Assinatura inválida de {remetente}. Mensagem rejeitada.")
+            return
+
+        print(f"Assinatura digital de {remetente} verificada.")
+
+        chave_publica_temporaria = base64.b64decode(
+            mensagem["chave_publica_temporaria"], validate=True
+        )
+        salt = base64.b64decode(mensagem["salt"], validate=True)
+        nonce = base64.b64decode(mensagem["nonce"], validate=True)
+        mensagem_cifrada = base64.b64decode(
+            mensagem["mensagem_cifrada"], validate=True
+        )
+        mac = base64.b64decode(mensagem["mac"], validate=True)
+
+        texto = descriptografar_mensagem_identidade(
+            chave_privada_identidade,
+            chave_publica_temporaria,
+            salt,
+            nonce,
+            mensagem_cifrada,
+            mac
+        )
+
+    except Exception as e:
+        print(f"Falha ao verificar ou descriptografar mensagem: {e}")
+        return
+
+    if remetente not in conversas:
+        conversas[remetente] = []
+
+    conversas[remetente].append((remetente, texto, timestamp))
+
+    id_mensagem = mensagem.get("id_mensagem")
+
+    if id_mensagem is not None:
+        enviar_json({
+            "acao": "confirmar_entrega",
+            "id_mensagem": id_mensagem
+        })
+
+    if remetente == destinatario_atual:
+        root.after(0, mostrar_conversa, destinatario_atual)
 
 def receber_mensagens():
     global sock, buffer
@@ -176,49 +275,12 @@ def receber_mensagens():
                     acao = mensagem.get("acao")
 
                     if acao == "enviar_mensagem":
-                        remetente = mensagem["remetente"]
-                        timestamp = mensagem["timestamp"]
-
-                        try:
-                            chave_publica_temporaria = base64.b64decode(
-                                mensagem["chave_publica_temporaria"],
-                                validate=True
-                            )
-
-                            salt = base64.b64decode(mensagem["salt"], validate=True)
-                            nonce = base64.b64decode(mensagem["nonce"], validate=True)
-                            mensagem_cifrada = base64.b64decode(mensagem["mensagem_cifrada"], validate=True)
-
-                            texto = descriptografar_mensagem_identidade(
-                                chave_privada_identidade,
-                                chave_publica_temporaria,
-                                salt,
-                                nonce,
-                                mensagem_cifrada
-                            )
-
-                        except Exception as e:
-                            print(f"Falha ao descriptografar mensagem: {e}")
-                            continue
-
-                        if remetente not in conversas:
-                            conversas[remetente] = []
-
-                        conversas[remetente].append((remetente, texto, timestamp))
-                        id_mensagem = mensagem.get("id_mensagem")
-
-                        if id_mensagem is not None:
-                            enviar_json({
-                                "acao": "confirmar_entrega",
-                                "id_mensagem": id_mensagem
-                            })
-
-                        if remetente == destinatario_atual:
-                            root.after(0, mostrar_conversa, destinatario_atual)
+                        processar_mensagem_recebida(mensagem)
 
                     elif acao == "chave_publica_destinatario":
                         destinatario = mensagem.get("destinatario")
                         chave_publica_b64 = mensagem.get("chave_publica")
+                        chave_assinatura_b64 = mensagem.get("chave_publica_assinatura")
 
                         if not destinatario or not chave_publica_b64:
                             print(f"Chave pública de {destinatario} não encontrada.")
@@ -227,10 +289,30 @@ def receber_mensagens():
                         try:
                             chave_bytes = base64.b64decode(chave_publica_b64, validate=True)
                             chaves_publicas_contatos[destinatario] = carregar_chave_publica(chave_bytes)
-                            print(f"Chave pública de {destinatario} carregada.")
+
+                            if chave_assinatura_b64:
+                                assinatura_bytes = base64.b64decode(chave_assinatura_b64, validate=True)
+
+                                chaves_assinatura_contatos[destinatario] = carregar_chave_publica_assinatura(
+                                    assinatura_bytes
+                                )
+                                solicitacoes_chaves_pendentes.discard(destinatario)
+
+                                print(f"Chaves públicas de {destinatario} carregadas.")
+
+                                mensagens_pendentes = mensagens_aguardando_chave.pop(destinatario, [])
+
+                                if mensagens_pendentes:
+                                    print(f"Processando {len(mensagens_pendentes)} mensagens" f"pendentes de {destinatario}")
+
+                                    for mensagem_pendente in mensagens_pendentes:
+                                        processar_mensagem_recebida(mensagem_pendente)
+
+                            else:
+                                print(f"Chave de assinatura de {destinatario} não encontrada.")
 
                         except Exception as e:
-                            print(f"Falha ao carregar chave pública: {e}")
+                            print(f"Falha ao carregar chaves públicas: {e}")
 
                     elif acao == "trocar_chave":
                         responder_troca_chaves(mensagem)
@@ -342,7 +424,7 @@ def carregar_contatos():
         )
 
 def enviar_mensagens():
-    global timer_digitacao
+    global timer_digitacao, chave_privada_assinatura
     chave_publica_destinatario = chaves_publicas_contatos.get(destinatario_atual)
 
     texto = entry_mensagem.get()
@@ -363,8 +445,9 @@ def enviar_mensagens():
         )
         return
 
-    chave_publica_temporaria, salt, nonce, mensagem_cifrada = (
-        criptografar_mensagem_identidade(chave_publica_destinatario, texto))
+    chave_publica_temporaria, salt, nonce, mensagem_cifrada, mac = criptografar_mensagem_identidade(
+        chaves_publicas_contatos[destinatario_atual], texto
+    )
     
     pacote = {
         "acao": "enviar_mensagem",
@@ -374,8 +457,32 @@ def enviar_mensagens():
         "chave_publica_temporaria": base64.b64encode(chave_publica_temporaria).decode("utf-8"),
         "salt": base64.b64encode(salt).decode("utf-8"),
         "nonce": base64.b64encode(nonce).decode("utf-8"),
-        "mensagem_cifrada": base64.b64encode(mensagem_cifrada).decode("utf-8")
+        "mensagem_cifrada": base64.b64encode(mensagem_cifrada).decode("utf-8"),
+        "mac": base64.b64encode(mac).decode("utf-8")
     }
+
+    dados_assinatura = json.dumps({
+        "remetente": pacote["remetente"],
+        "destinatario": pacote["destinatario"],
+        "timestamp": pacote["timestamp"],
+        "chave_publica_temporaria": pacote["chave_publica_temporaria"],
+        "salt": pacote["salt"],
+        "nonce": pacote["nonce"],
+        "mensagem_cifrada": pacote["mensagem_cifrada"],
+        "mac": pacote["mac"]
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    
+
+    assinatura = assinar_mensagem(
+        chave_privada_assinatura,
+        dados_assinatura
+    )
+
+    pacote["assinatura"] = base64.b64encode(
+        assinatura
+    ).decode("utf-8")
+
     enviar_json(pacote)
 
     if destinatario_atual not in conversas:
@@ -419,7 +526,7 @@ def atualizar_status_conexao(msg, cor="gray"):
         label_status.after(5000, lambda: label_status.config(text=""))
 
 def iniciar_chat():
-    global usuario, destinatario_atual, sock, buffer, chave_privada_identidade
+    global usuario, destinatario_atual, sock, buffer, chave_privada_identidade, chave_privada_assinatura
 
     usuario = entry_usuario.get()
     senha = entry_senha.get()
@@ -476,13 +583,33 @@ def iniciar_chat():
                 chave_publica_serializada
             ).decode("utf-8")
 
+            arquivo_assinatura = Path("chaves_assinatura") / f"{identificador}.pem"
+
+            if arquivo_assinatura.exists():
+                chave_privada_assinatura = carregar_chave_privada(
+                    arquivo_assinatura,
+                    senha
+                )
+            else:
+                chave_privada_assinatura, chave_publica_assinatura = gerar_chaves_assinatura()
+
+                salvar_chave_privada(chave_privada_assinatura, arquivo_assinatura, senha)
+
+            chave_publica_assinatura = chave_privada_assinatura.public_key()
+
+            chave_publica_assinatura_serializada = serializar_chave_publica_assinatura(chave_publica_assinatura)
+
+            chave_publica_assinatura_base64 = base64.b64encode(
+                chave_publica_assinatura_serializada
+            ).decode("utf-8")
+
 
             enviar_json({
                 "acao": "atualizar_chave_publica",
-                "chave_publica": chave_publica_base64
+                "chave_publica": chave_publica_base64,
+                "chave_publica_assinatura": chave_publica_assinatura_base64
             })
 
-            print("[DEBUG CLIENTE] Solicitação de atualização da chave pública enviada.")
             
             buffer = restante.decode('utf-8')
 
@@ -580,8 +707,6 @@ def selecionar_contato(event):
             "destinatario": destinatario_atual
         })
         print(f"[DEBUG] {usuario} selecionou {destinatario_atual}")
-        print("[DEBUG] Chaves de sessão:", list(chaves_sessao.keys()))
-        print("[DEBUG] Trocas em andamento:", list(estado_troca_chaves.keys()))
 
         if (
             destinatario_atual not in chaves_sessao

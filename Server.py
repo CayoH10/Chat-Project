@@ -23,7 +23,8 @@ def inicializar_banco():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
             senha_hash TEXT NOT NULL,
-            chave_publica TEXT
+            chave_publica TEXT,
+            chave_publica_assinatura TEXT
         )
     ''')
 
@@ -33,6 +34,12 @@ def inicializar_banco():
         cursor.execute("""
             ALTER TABLE usuarios
             ADD COLUMN chave_publica TEXT""")
+
+    if "chave_publica_assinatura" not in colunas:
+        cursor.execute("""
+            ALTER TABLE usuarios
+            ADD COLUMN chave_publica_assinatura TEXT
+        """)
 
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS mensagens (
@@ -139,7 +146,6 @@ def lidar_com_usuario(cliente_socket, endereco):
             }
 
             cliente_socket.send((json.dumps(resposta) + '\n').encode('utf-8'))
-            print(f"[DEBUG - SERVIDOR] Pedido de listar_contatos recebido de {endereco}")
             cliente_socket.close()
 
         elif acao == "enviar_mensagem":
@@ -238,10 +244,13 @@ def lidar_com_usuario(cliente_socket, endereco):
                             "acao": "enviar_mensagem",
                             "id_mensagem": msg_id,
                             "remetente": remetente,
+                            "destinatario": usuario,
                             "chave_publica_temporaria": pacote_armazenado["chave_publica_temporaria"],
                             "salt": pacote_armazenado["salt"],
                             "nonce": pacote_armazenado["nonce"],
                             "mensagem_cifrada": pacote_armazenado["mensagem_cifrada"],
+                            "mac": pacote_armazenado["mac"],
+                            "assinatura": pacote_armazenado["assinatura"],
                             "timestamp": timestamp
                         }
 
@@ -305,13 +314,12 @@ def escutar_mensagens(cliente_socket, usuario):
 
                 if acao == "trocar_chave":
                     print("[DEBUG] Servidor recebeu uma solicitação de troca de chaves.")
-                    remetente = requisicao.get("remetente")
+                    remetente = usuario
                     destino = requisicao.get("destinatario")
                     chave_publica = requisicao.get("chave_publica")
                     salt = requisicao.get("salt")
-
-                    if not remetente or not destino or not chave_publica or not salt:
-                        print("Solicitação de troca de chaves incompleta.")
+                    if not remetente or not destino or destino == usuario or not chave_publica or not salt:
+                        print("Solicitação de troca de chaves incompleta ou inválida.")
                         continue
 
                     pacote = {
@@ -346,8 +354,11 @@ def escutar_mensagens(cliente_socket, usuario):
                             print(f"Solicitação de chave armazenada para {destino}")
 
                 if acao == "resposta_chave":
-                    remetente = requisicao.get("remetente")
+                    remetente = usuario
                     destino = requisicao.get("destinatario")
+                    if not destino or destino == usuario or not requisicao.get("chave_publica") or not requisicao.get("salt"):
+                        print("Resposta de chave incompleta ou inválida.")
+                        continue
 
                     pacote = {
                         "acao": "resposta_chave",
@@ -370,15 +381,30 @@ def escutar_mensagens(cliente_socket, usuario):
                             print(f"[AVISO] Desinatario {destino} está offline.")
 
                 if acao == "enviar_mensagem":
-                    remetente = requisicao.get("remetente")
+                    remetente = usuario
                     destinatario = requisicao.get("destinatario")
+
+                    if requisicao.get("remetente") != usuario:
+                        print(f"Tentativa de falsificar remetente por {usuario}.")
+                        continue
                     mensagem_cifrada = requisicao.get("mensagem_cifrada")
                     nonce = requisicao.get("nonce")
                     timestamp = requisicao.get("timestamp")
                     chave_publica_temporaria = requisicao.get("chave_publica_temporaria")
                     salt = requisicao.get("salt")
+                    mac = requisicao.get("mac")
+                    assinatura = requisicao.get("assinatura")
 
-                    if not all([remetente, destinatario, nonce, mensagem_cifrada, timestamp, chave_publica_temporaria, salt]):
+                    if not all([remetente, 
+                                destinatario, 
+                                nonce, 
+                                mensagem_cifrada, 
+                                timestamp, 
+                                chave_publica_temporaria, 
+                                salt, 
+                                mac,
+                                assinatura
+                                ]):
                         print("Pacote de mensagem incompleto.")
                         continue
 
@@ -386,7 +412,9 @@ def escutar_mensagens(cliente_socket, usuario):
                         "chave_publica_temporaria": requisicao.get("chave_publica_temporaria"),
                         "salt": requisicao.get("salt"),
                         "nonce": requisicao.get("nonce"),
-                        "mensagem_cifrada": requisicao.get("mensagem_cifrada")
+                        "mensagem_cifrada": requisicao.get("mensagem_cifrada"),
+                        "mac": mac,
+                        "assinatura": assinatura
                     })
 
                     id_mensagem = salvar_mensagem_offline(remetente, destinatario, dados_cifrados, timestamp)
@@ -399,11 +427,14 @@ def escutar_mensagens(cliente_socket, usuario):
                                 "acao": "enviar_mensagem",
                                 "id_mensagem": id_mensagem,
                                 "remetente": remetente,
+                                "destinatario": destinatario,
                                 "chave_publica_temporaria": chave_publica_temporaria,
                                 "salt": salt,
                                 "nonce": nonce,
                                 "mensagem_cifrada": mensagem_cifrada,
-                                "timestamp": timestamp
+                                "timestamp": timestamp,
+                                "mac": mac,
+                                "assinatura": assinatura
                             }
 
                             socket_dest.sendall((json.dumps(pacote) + '\n').encode('utf-8'))
@@ -424,37 +455,45 @@ def escutar_mensagens(cliente_socket, usuario):
                         with sqlite3.connect("usuarios.db") as conn:
                             cursor = conn.cursor()
 
-                            cursor.execute("SELECT chave_publica FROM usuarios WHERE username = ?",
-                                           (destinatario,))
+                            cursor.execute("""
+                                SELECT chave_publica, chave_publica_assinatura 
+                                FROM usuarios 
+                                WHERE username = ?
+                                """, (destinatario,))
                             resultado = cursor.fetchone()
 
-                        if resultado and resultado[0]:
+                        if resultado:
                             resposta = {
                                 "acao": "chave_publica_destinatario",
                                 "destinatario": destinatario,
-                                "chave_publica": resultado[0]
+                                "chave_publica": resultado[0],
+                                "chave_publica_assinatura": resultado[1]
                             }
-                            cliente_socket.sendall((json.dumps(resposta) + "\n").encode("utf-8"))
-                            print(f"Chave publica de {destinatario} enviada para {usuario}.")
+
+                            cliente_socket.sendall((json.dumps(resposta) + '\n').encode("utf-8"))
+                            print(f"Chaves públicas de {destinatario} enviadas para {usuario}.")
 
                         else:
-                            print(f"Chave publica de {destinatario} não encontrada.")
+                            print(f"Usuário {destinatario} não encontrado.")
 
                             resposta = {
                                 "acao": "chave_publica_destinatario",
                                 "destinatario": destinatario,
-                                "chave_publica": None
+                                "chave_publica": None,
+                                "chave_publica_assinatura": None
                             }
-                            cliente_socket.sendall((json.dumps(resposta) + "\n").encode("utf-8"))
+
+                            cliente_socket.sendall((json.dumps(resposta) + '\n').encode("utf-8"))
 
                     except Exception as e:
-                        print(f"Consulta de chave publica: {e}")
+                        print(f"Consulta de chaves publicas: {e}")
 
                 elif acao == "atualizar_chave_publica":
                     chave_publica = requisicao.get("chave_publica")
+                    chave_publica_assinatura = requisicao.get("chave_publica_assinatura")
 
-                    if not chave_publica:
-                        print(f"Chave pública ausente na solicitação de {usuario}.")
+                    if not chave_publica or not chave_publica_assinatura:
+                        print(f"Chaves públicas ausentes na solicitação de {usuario}.")
 
                     else:
                         try:
@@ -463,20 +502,21 @@ def escutar_mensagens(cliente_socket, usuario):
 
                                 cursor.execute("""
                                     UPDATE usuarios
-                                    SET chave_publica = ?
+                                    SET chave_publica = ?,
+                                        chave_publica_assinatura = ?
                                     WHERE username = ?
                                     """,
-                                    (chave_publica, usuario)
+                                    (chave_publica, chave_publica_assinatura, usuario)
                                 )
 
                                 if cursor.rowcount > 0:
-                                    print(f"Chave pública atualizada para {usuario}.")
+                                    print(f"Chaves públicas atualizadas para {usuario}.")
 
                                 else:
                                     print(f"Usuário {usuario} não encontrado.")
 
                         except Exception as e:
-                            print(f"Falha ao atualizar chave publica: {e}.")
+                            print(f"Falha ao atualizar chaves publicas: {e}.")
 
                 elif acao == "confirmar_entrega":
                     id_mensagem = requisicao.get("id_mensagem")

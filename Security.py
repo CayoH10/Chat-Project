@@ -3,6 +3,8 @@ import ssl
 import ipaddress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import hmac
+import hashlib
 
 from cryptography import x509
 from cryptography.x509.oid import NameOID
@@ -12,6 +14,7 @@ from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.hazmat.primitives.asymmetric import x25519
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.asymmetric import ed25519
 
 PASTA_SEGURANCA = Path(__file__).resolve().parent
 ARQUIVO_CERTIFICADO = PASTA_SEGURANCA / "servidor_cert.pem"
@@ -134,6 +137,22 @@ def derivar_chave_sessao(chave_privada, chave_publica_remota, salt):
 
     return chave
 
+def derivar_chaves_mensagem(chave_privada, chave_publica_remota, salt):
+
+    segredo_compartilhado = chave_privada.exchange(chave_publica_remota)
+
+    chaves = HKDF(
+        algorithm=hashes.SHA256(),
+        length=64,
+        salt=salt,
+        info=b"chat-e2ee-aes256-hmac-sha256-v1"
+    ).derive(segredo_compartilhado)
+
+    chave_aes = chaves[:32]
+    chave_hmac = chaves[32:]
+
+    return chave_aes, chave_hmac
+
 def criptografar_mensagem(chave, mensagem):
 
     aes = AESGCM(chave)
@@ -187,39 +206,89 @@ def carregar_chave_privada(arquivo, senha):
 def obter_chave_publica_identidade(chave_privada):
     return serializar_chave_publica(chave_privada.public_key())
 
+
 def criptografar_mensagem_identidade(chave_publica_destinatario, mensagem):
     chave_privada_temp, chave_publica_temp = gerar_chaves_dh()
-
     salt = os.urandom(16)
 
-    chave = derivar_chave_sessao(
+    chave_aes, chave_hmac = derivar_chaves_mensagem(
         chave_privada_temp,
         chave_publica_destinatario,
         salt
     )
 
-    nonce, mensagem_cifrada = criptografar_mensagem(chave, mensagem)
+    nonce, mensagem_cifrada = criptografar_mensagem(chave_aes, mensagem)
+
     chave_publica_bytes = serializar_chave_publica(chave_publica_temp)
 
-    return chave_publica_bytes, salt, nonce, mensagem_cifrada
+    dados_autenticados = (
+        chave_publica_bytes + salt + nonce + mensagem_cifrada
+    )
+
+    mac = hmac.new(
+        chave_hmac,
+        dados_autenticados,
+        hashlib.sha256
+    ).digest()
+
+    return chave_publica_bytes, salt, nonce, mensagem_cifrada, mac
 
 def descriptografar_mensagem_identidade(
         chave_privada_destinatario,
         chave_publica_temporaria,
         salt,
         nonce,
-        mensagem_cifrada
+        mensagem_cifrada,
+        mac
 ):
     chave_publica_temp = carregar_chave_publica(chave_publica_temporaria)
 
-    chave = derivar_chave_sessao(
+    chave_aes, chave_hmac = derivar_chaves_mensagem(
         chave_privada_destinatario,
         chave_publica_temp,
         salt
     )
 
-    aes = AESGCM(chave)
+    dados_autenticados = (
+        chave_publica_temporaria + salt + nonce + mensagem_cifrada
+    )
 
+    mac_esperado = hmac.new(
+        chave_hmac,
+        dados_autenticados,
+        hashlib.sha256
+    ).digest()
+
+    if not hmac.compare_digest(mac, mac_esperado):
+        raise ValueError("HMAC inválido. Mensagem descartada.")
+
+    aes = AESGCM(chave_aes)
     mensagem_bytes = aes.decrypt(nonce, mensagem_cifrada, None)
 
     return mensagem_bytes.decode("utf-8")
+
+def gerar_chaves_assinatura():
+    chave_privada = ed25519.Ed25519PrivateKey.generate()
+    chave_publica = chave_privada.public_key()
+
+    return chave_privada, chave_publica
+
+def serializar_chave_publica_assinatura(chave_publica):
+    return chave_publica.public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw
+    )
+
+def assinar_mensagem(chave_privada, dados):
+    return chave_privada.sign(dados)
+
+def verificar_assinatura(chave_publica, dados, assinatura):
+    try:
+        chave_publica.verify(assinatura, dados)
+        return True
+    except Exception:
+        return False
+
+def carregar_chave_publica_assinatura(chave_bytes):
+    return ed25519.Ed25519PublicKey.from_public_bytes(chave_bytes)
+

@@ -14,3 +14,8 @@ __pycache__/
 
 # Ambiente virtual
 .venv/
+
+# Chaves privadas
+*.pem
+chaves_identidade/
+chaves_assinatura/
